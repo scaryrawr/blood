@@ -77,11 +77,8 @@ priv fn sim_bind_buffer(store: std.sync.Shared<std.sync.Mutex<SimState>>, bg_i: 
         let .Some(gi) = sim_find_bind_set(st, st.bind_builders, st.bind_builder_index, bg) else { return .Err(.InvalidHandle) }
         let .Some(i) = sim_find_buf(st, buf) else { return .Err(.InvalidHandle) }
         let u = st.buffers[i].desc.usage
-        let is_uni = u.has(BUF_UNIFORM)
-        if !is_uni && !u.has(BUF_STORAGE) { return .Err(.InvalidUsage) }
-        let align = if is_uni { WEBGPU_UNIFORM_OFFSET_ALIGN } else { WEBGPU_STORAGE_OFFSET_ALIGN }
-        if (offset % align) != 0u64 || (size % WEBGPU_COPY_ALIGN) != 0u64 { return .Err(.Unaligned) }
-        if !sim_range_ok(offset, size, st.buffers[i].desc.size) { return .Err(.OutOfBounds) }
+        let validation = try u.validate_binding(st.buffers[i].desc.size, offset, size)
+        if validation is .Err(error) { return .Err(error) }
         for k in 0..st.bind_builders[gi].entries.len() {
             if st.bind_builders[gi].entries[k].binding == binding { return .Err(.InvalidUsage) }
         }
@@ -325,7 +322,7 @@ priv fn sim_submit(store: std.sync.Shared<std.sync.Mutex<SimState>>, ci_iss: u64
         for k in 0..pending.len() { sim_apply_cmd(mut st, pending[k]) }
         let serial = st.next_serial
         st.next_serial = serial + 1u64
-        let fence = Fence { epoch: st.issuer, device_gen: st.device_gen, serial }
+        let fence = Fence { epoch: st.issuer, device_gen: st.device_gen, serial, provider: true }
         st.ops.push(.Submit { fence })
         if st.auto_complete {
             st.fences.push(SimFence { fence, status: .Completed })

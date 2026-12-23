@@ -1,0 +1,55 @@
+namespace gpu.metal
+
+/// A borrowed shared MTLBuffer and its byte range at a group-zero MSL buffer index.
+@derive(Copy)
+pub struct ExternalBinding {
+    pub index: u32
+    pub object: std.ffi.Ptr<u8>
+    pub desc: gpu.BufferDesc
+    pub offset: u64 = 0
+    pub size: u64
+}
+
+priv fn release_imports(move buffers: Vec<gpu.Buffer>) needs { gpu.Gpu } {
+    for buffer in move buffers { gpu.Gpu.destroy_buffer(move buffer) }
+}
+
+/// Submit one dispatch and wait for successful completion. The caller must finish
+/// prior work, retain the allocations and exclude all other access until return.
+pub fn compute_sync(pipe: gpu.ComputePipeline, bindings: [ExternalBinding],
+    x: u32, y: u32, z: u32, width: u32, height: u32, depth: u32)
+    needs { gpu.Gpu, Metal } fails { gpu.Error } {
+    if bindings.len() == 0 { fail .InvalidDesc }
+    let buffers = Vec.new_linear<gpu.Buffer>()
+    defer release_imports(move buffers)
+    let builder = gpu.Gpu.begin_bind_group()?
+    let bound = try {
+        for binding in bindings {
+            let buffer = Metal.import_synchronized_buffer(binding.object, binding.desc)?
+            let result = try gpu.Gpu.bind_buffer(mut builder, binding.index, buffer, binding.offset, binding.size)
+            buffers.push_linear(move buffer)
+            if result is .Err(error) { fail error }
+        }
+    }
+    if bound is .Err(error) {
+        gpu.Gpu.discard_bind_group(move builder)
+        fail error
+    }
+    let group = gpu.Gpu.build_bind_group(move builder)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+    let encoder = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move encoder)?
+    let recorded = try {
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0, group)?
+        Metal.dispatch_threadgroups(mut pass, x, y, z, width, height, depth)?
+    }
+    let encoder = gpu.Gpu.end_compute(move pass)?
+    if recorded is .Err(error) {
+        gpu.Gpu.discard_encoder(move encoder)
+        fail error
+    }
+    let commands = gpu.Gpu.finish(move encoder)?
+    let fence = gpu.Gpu.submit(move commands)?
+    gpu.Gpu.wait_fence(fence)?
+}

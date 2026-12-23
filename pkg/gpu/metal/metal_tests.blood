@@ -1,0 +1,591 @@
+namespace gpu.metal
+
+@target(os: "macos")
+priv extern service Fixture {
+    fn untracked(ctx: std.ffi.Ptr<u8>, size: u64) -> u64 = "blood_gpu_metal_fixture_untracked"
+    fn borrow_buffer(ctx: std.ffi.Ptr<u8>, key: u64) -> Option<std.ffi.Ptr<u8>> = "blood_gpu_metal_borrow_buffer"
+}
+
+priv const ADD_LANE: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void add_lane(device const uint *src [[buffer(0)]], device uint *dst [[buffer(2)]],
+                         uint id [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+        dst[id] = src[id] + lane;
+    }
+    """
+
+test "Metal synchronous compute validates external ranges and completes before returning" {
+    if std.os.target_os() != 1 { return }
+    if !(provide { Runtime } { device_available() }) { return }
+    provide { Runtime, Fixture, Live } {
+        let owner = open_device()?
+        defer Native.close(owner)
+        let src = Fixture.untracked(owner, 272)
+        let dst = Fixture.untracked(owner, 288)
+        let input = Fixture.borrow_buffer(owner, src) ?? fail gpu.Error.OutOfMemory
+        let output = Fixture.borrow_buffer(owner, dst) ?? fail gpu.Error.OutOfMemory
+        assert Native.write(owner, src, 256, [7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0, 10, 0, 0, 0]) == 0
+        let shader = gpu.Gpu.compile_shader(.Msl, ADD_LANE)?
+        defer gpu.Gpu.destroy_shader(move shader)
+        let pipe = gpu.Gpu.create_compute_pipeline(shader, "add_lane")?
+        defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+        let desc = gpu.BufferDesc { size: 272, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE) }
+        let a = ExternalBinding { index: 0, object: input, desc, offset: 256, size: 16 }
+        let b = ExternalBinding { index: 2, object: output, desc, offset: 256, size: 16 }
+        let bad = b
+        bad.size = 20
+        let range_error = try compute_sync(pipe, [a, bad], 2, 1, 1, 2, 1, 1)
+        assert range_error is .Err(.OutOfBounds)
+        bad.offset = 4
+        let alignment_error = try compute_sync(pipe, [a, bad], 2, 1, 1, 2, 1, 1)
+        assert alignment_error is .Err(.Unaligned)
+        let missing = b
+        missing.object = std.ffi.Ptr.null()
+        let import_error = try compute_sync(pipe, [a, missing], 2, 1, 1, 2, 1, 1)
+        assert import_error is .Err(.InvalidHandle)
+        let group_error = try compute_sync(pipe, [a, b], 2, 1, 1, 0, 1, 1)
+        assert group_error is .Err(.InvalidDesc)
+        assert hit_queue_limit(64)?
+        compute_sync(pipe, [b, a], 2, 1, 1, 2, 1, 1)?
+        let bytes: [u8; 16] = [0; 16]
+        assert Native.read(owner, dst, 256, mut bytes) == 0
+        assert bytes == [7, 0, 0, 0, 9, 0, 0, 0, 9, 0, 0, 0, 11, 0, 0, 0]
+    }
+}
+
+priv const GROUPS: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    [[max_total_threads_per_threadgroup(8)]]
+    kernel void stamp(device uint *out [[buffer(0)]], uint3 pos [[thread_position_in_grid]],
+                      uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+        out[pos.x + 4 * pos.y + 8 * pos.z] = 10 * group.x + lane;
+    }
+    """
+
+priv fn stamp(pipe: gpu.ComputePipeline, buffer: gpu.Buffer) -> gpu.Fence needs { gpu.Gpu, Metal } fails { gpu.Error } {
+    let group = storage_group(buffer)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+    let encoder = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move encoder)?
+    let recorded = try {
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0, group)?
+        let zero = try Metal.dispatch_threadgroups(mut pass, 1, 1, 1, 2, 0, 2)
+        let large = try Metal.dispatch_threadgroups(mut pass, 1, 1, 1, 2, 2, 3)
+        let overflow = try Metal.dispatch_threadgroups(mut pass, std.u32.MAX, 1, 1, 2, 2, 2)
+        if !(zero is .Err(.InvalidDesc)) || !(large is .Err(.InvalidDesc)) || !(overflow is .Err(.InvalidDesc)) {
+            fail .InvalidDesc
+        }
+        Metal.dispatch_threadgroups(mut pass, 2, 1, 1, 2, 2, 2)?
+    }
+    let encoder = gpu.Gpu.end_compute(move pass)?
+    if recorded is .Err(error) {
+        gpu.Gpu.discard_encoder(move encoder)
+        fail error
+    }
+    let command = gpu.Gpu.finish(move encoder)?
+    gpu.Gpu.submit(move command)?
+}
+
+test "Metal writes explicit 3D groups into an externally owned buffer without copying" {
+    if std.os.target_os() != 1 { return }
+    provide { Runtime, Fixture } {
+        let owner = Native.open() ?? return
+        defer Native.close(owner)
+        let key = Native.buffer(owner, 80)
+        let object = Fixture.borrow_buffer(owner, key) ?? fail gpu.Error.OutOfMemory
+        provide { Live } {
+            let desc = gpu.BufferDesc { size: 64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST) }
+            let shader = gpu.Gpu.compile_shader(.Msl, GROUPS)?
+            defer gpu.Gpu.destroy_shader(move shader)
+            let pipe = gpu.Gpu.create_compute_pipeline(shader, "stamp")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+            let buffer = Metal.import_buffer(object, desc)?
+            defer gpu.Gpu.destroy_buffer(move buffer)
+            let fence = stamp(pipe, buffer)?
+            gpu.Gpu.wait_fence(fence)?
+        }
+        let bytes: [u8; 64] = [0; 64]
+        assert Native.read(owner, key, 0, mut bytes) == 0
+        let expected: [u8; 16] = [0, 1, 10, 11, 2, 3, 12, 13, 4, 5, 14, 15, 6, 7, 16, 17]
+        for i in 0u64..16 { assert bytes[4 * i] == expected[i] }
+    }
+}
+
+test "Metal requires explicit synchronization for untracked buffers and dispatches into the original allocation" {
+    if std.os.target_os() != 1 { return }
+    if !(provide { Runtime } { device_available() }) { return }
+    provide { Runtime, Fixture, Live } {
+        let owner = open_device()?
+        defer Native.close(owner)
+        let key = Fixture.untracked(owner, 64)
+        let object = Fixture.borrow_buffer(owner, key) ?? fail gpu.Error.OutOfMemory
+        let usage = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE)
+        let desc = gpu.BufferDesc { size: 64, usage }
+        assert import_error(object, desc)? is .InvalidUsage
+        let oversized = try Metal.import_synchronized_buffer(object, gpu.BufferDesc { size: 68, usage })
+        match move oversized {
+            .Err(error) => assert error is .OutOfBounds,
+            .Ok(b) => {
+                gpu.Gpu.destroy_buffer(move b)
+                assert false
+            },
+        }
+        let buffer = Metal.import_synchronized_buffer(object, desc)?
+        defer gpu.Gpu.destroy_buffer(move buffer)
+        let shader = gpu.Gpu.compile_shader(.Msl, GROUPS)?
+        defer gpu.Gpu.destroy_shader(move shader)
+        let pipe = gpu.Gpu.create_compute_pipeline(shader, "stamp")?
+        defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+        let fence = stamp(pipe, buffer)?
+        gpu.Gpu.wait_fence(fence)?
+        let bytes: [u8; 8] = [0; 8]
+        assert Native.read(owner, key, 56, mut bytes) == 0
+        assert bytes == [16, 0, 0, 0, 17, 0, 0, 0]
+    }
+}
+
+priv fn import_error(object: std.ffi.Ptr<u8>, desc: gpu.BufferDesc) -> gpu.Error needs { gpu.Gpu, Metal } fails { gpu.Error } {
+    let result = try Metal.import_buffer(object, desc)
+    match move result {
+        .Err(error) => error,
+        .Ok(buffer) => {
+            gpu.Gpu.destroy_buffer(move buffer)
+            fail .InvalidUsage
+        },
+    }
+}
+
+priv fn submit_import(owner: std.ffi.Ptr<u8>, dst: gpu.Buffer) -> gpu.Fence needs { Runtime, Fixture, gpu.Gpu, Metal } fails { gpu.Error } {
+    let key = Native.buffer(owner, 16)
+    let object = Fixture.borrow_buffer(owner, key) ?? fail .OutOfMemory
+    let usage = gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    let desc = gpu.BufferDesc { size: 4, usage }
+    assert import_error(std.ffi.Ptr.null(), desc)? is .InvalidHandle
+    assert import_error(owner, desc)? is .InvalidHandle
+    assert import_error(object, gpu.BufferDesc { size: 17, usage })? is .OutOfBounds
+    assert import_error(object, gpu.BufferDesc { size: 0, usage })? is .InvalidDesc
+    let src = Metal.import_buffer(object, desc)?
+    defer gpu.Gpu.destroy_buffer(move src)
+    let alias = Metal.import_buffer(object, desc)?
+    defer gpu.Gpu.destroy_buffer(move alias)
+    Native.drop(owner, key)
+    if Fixture.borrow_buffer(owner, key).is_some() { fail .InvalidHandle }
+    let bytes: [u8; 4] = [0; 4]
+    let read = try gpu.Gpu.read_buffer(src, 4, mut bytes)
+    let write = try gpu.Gpu.write_buffer(mut src, 4, [1, 2, 3, 4])
+    if !(read is .Err(.OutOfBounds)) || !(write is .Err(.OutOfBounds)) { fail .OutOfBounds }
+    let encoder = gpu.Gpu.begin_encoder()?
+    defer gpu.Gpu.discard_encoder(move encoder)
+    let copy = try gpu.Gpu.copy_buffer(mut encoder, src, 4, dst, 0, 4)
+    let overlap = try gpu.Gpu.copy_buffer(mut encoder, src, 0, alias, 0, 4)
+    if !(copy is .Err(.OutOfBounds)) || !(overlap is .Err(.InvalidUsage)) { fail .InvalidUsage }
+    gpu.Gpu.write_buffer(mut src, 0, [7, 8, 9, 10])?
+    let cmd = record_copy(src, dst)?
+    gpu.Gpu.submit(move cmd)?
+}
+
+test "Metal bounds imported handles and retains the source after both owners release it" {
+    if std.os.target_os() != 1 { return }
+    if !(provide { Runtime } { device_available() }) { return }
+    provide { Runtime, Fixture, Live } {
+        let owner = open_device()?
+        defer Native.close(owner)
+        let dst = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 4, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) })?
+        defer gpu.Gpu.destroy_buffer(move dst)
+        let fence = submit_import(owner, dst)?
+        gpu.Gpu.wait_fence(fence)?
+        let bytes: [u8; 4] = [0; 4]
+        assert gpu.Gpu.read_buffer(dst, 0, mut bytes)? == 4
+        assert bytes == [7, 8, 9, 10]
+    }
+}
+
+priv const COMPUTE: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    [[max_total_threads_per_threadgroup(8)]]
+    kernel void fill(device uint *out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+        out[id] = 2 * id + 1;
+    }
+    """
+
+priv const USHORT_GRID: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void fill(device uint *out [[buffer(0)]], ushort id [[thread_position_in_grid]]) {
+        out[id] = id;
+    }
+    """
+
+priv const TRIANGLE: str = """
+    #include <metal_stdlib>
+    using namespace metal;
+    vertex float4 fullscreen(uint v [[vertex_id]], uint instance [[instance_id]]) {
+        const float2 positions[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+        return float4(positions[v % 3], float(instance & 1) * 0.5, 1);
+    }
+    fragment float4 red(constant uint &red_channel [[buffer(8)]]) {
+        return float4(float(red_channel), 0, 0, 1);
+    }
+    """
+
+priv fn device_available() -> bool needs { Runtime } {
+    let .Some(ctx) = Native.open() else { return false }
+    Native.close(ctx)
+    true
+}
+
+priv fn storage_group(buffer: gpu.Buffer) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let b = gpu.Gpu.begin_bind_group()?
+    let bound = try gpu.Gpu.bind_buffer(mut b, 0, buffer, 0, buffer.size())
+    if bound is .Err(error) {
+        gpu.Gpu.discard_bind_group(move b)
+        fail error
+    }
+    gpu.Gpu.build_bind_group(move b)?
+}
+
+priv fn compute(pipe: gpu.ComputePipeline, group: gpu.BindGroup, threads: u32) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let encoder = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move encoder)?
+    let recorded = try {
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0, group)?
+        gpu.Gpu.dispatch(mut pass, threads, 1, 1)?
+    }
+    let encoder = gpu.Gpu.end_compute(move pass)?
+    if recorded is .Err(error) {
+        gpu.Gpu.discard_encoder(move encoder)
+        fail error
+    }
+    let command = gpu.Gpu.finish(move encoder)?
+    gpu.Gpu.submit(move command)?
+}
+
+test "Metal dispatch respects a kernel threadgroup limit below the execution width" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    provide { Runtime, Live } {
+        let output = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 128, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) })?
+        defer gpu.Gpu.destroy_buffer(move output)
+        let shader = gpu.Gpu.compile_shader(.Msl, COMPUTE)?
+        defer gpu.Gpu.destroy_shader(move shader)
+        let pipe = gpu.Gpu.create_compute_pipeline(shader, "fill")?
+        defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+        let group = storage_group(output)?
+        defer gpu.Gpu.destroy_bind_group(move group)
+        let fence = compute(pipe, group, 32)?
+        gpu.Gpu.wait_fence(fence)?
+        assert gpu.Gpu.poll_fence(fence)
+        let bytes: [u8; 128] = [0; 128]
+        assert gpu.Gpu.read_buffer(output, 0, mut bytes)? == 128
+        for i in 0u64..32 { assert bytes[i * 4] == (2 * i + 1).to_u8() }
+    }
+}
+
+test "Metal dispatch preserves a 65535-thread grid for a ushort kernel" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    provide { Runtime, Live } {
+        let usage = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+        let output = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 262_144, usage })?
+        defer gpu.Gpu.destroy_buffer(move output)
+        let shader = gpu.Gpu.compile_shader(.Msl, USHORT_GRID)?
+        defer gpu.Gpu.destroy_shader(move shader)
+        let pipe = gpu.Gpu.create_compute_pipeline(shader, "fill")?
+        defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+        let group = storage_group(output)?
+        defer gpu.Gpu.destroy_bind_group(move group)
+        let fence = compute(pipe, group, 65_535)?
+        gpu.Gpu.wait_fence(fence)?
+        let last: [u8; 4] = [0; 4]
+        assert gpu.Gpu.read_buffer(output, 65_534 * 4, mut last)? == 4
+        assert last == [254, 255, 0, 0]
+    }
+}
+
+priv fn render_group(color: gpu.Buffer, target: gpu.Texture, alias: bool) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let bound = try {
+        let offset: u64 = if alias { 256 } else { 0 }
+        gpu.Gpu.bind_buffer(mut builder, 0, color, offset, 4)?
+        if alias { gpu.Gpu.bind_texture(mut builder, 1, target)? }
+    }
+    if bound is .Err(error) {
+        gpu.Gpu.discard_bind_group(move builder)
+        fail error
+    }
+    gpu.Gpu.build_bind_group(move builder)?
+}
+
+priv fn draw_at_limits(mut pass: gpu.RenderPass) needs { gpu.Gpu } fails { gpu.Error } {
+    let max = std.u32.MAX
+    let vertex = try gpu.Gpu.draw(mut pass, 3, 1, max, 0)
+    let instance = try gpu.Gpu.draw(mut pass, 3, 2, 0, max)
+    let indexed = try gpu.Gpu.draw_indexed(mut pass, 3, 2, 0, 0, max)
+    if !(vertex is .Err(.OutOfBounds)) || !(instance is .Err(.OutOfBounds)) || !(indexed is .Err(.OutOfBounds)) {
+        fail .InvalidUsage
+    }
+    gpu.Gpu.draw(mut pass, 1, 1, max, max - 1)?
+    gpu.Gpu.draw_indexed(mut pass, 3, 1, 0, 0, max - 1)?
+}
+
+priv fn render(pipe: gpu.Pipeline, indices: gpu.Buffer, target: gpu.Texture, readback: gpu.Buffer,
+    valid: gpu.BindGroup, alias: gpu.BindGroup) -> gpu.Fence
+    needs { gpu.Gpu } fails { gpu.Error } {
+    let layout = gpu.RowLayout.tight(2, 1, 4) ?? fail .InvalidDesc
+    let encoder = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_render(move encoder, target, .Clear, .Store, gpu.ClearColor { g: 1.0 })?
+    let recorded = try {
+        gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_render_bind_group(mut pass, 0, valid)?
+        let alias_result = try gpu.Gpu.set_render_bind_group(mut pass, 0, alias)
+        if !(alias_result is .Err(.InvalidUsage)) { fail .InvalidUsage }
+        gpu.Gpu.set_index_buffer(mut pass, indices, .U16, 0, 6)?
+        let rect = gpu.DeviceBox.new(1, 0, 2, 1) ?? fail .InvalidDesc
+        gpu.Gpu.set_scissor(mut pass, rect)?
+        draw_at_limits(mut pass)?
+    }
+    let encoder = gpu.Gpu.end_render(move pass)?
+    let copied = try {
+        if recorded is .Err(error) { fail error }
+        gpu.Gpu.copy_tex_to_buf(mut encoder, target, readback, 0, layout)?
+    }
+    if copied is .Err(error) {
+        gpu.Gpu.discard_encoder(move encoder)
+        fail error
+    }
+    let command = gpu.Gpu.finish(move encoder)?
+    gpu.Gpu.submit(move command)?
+}
+
+test "Metal checks draw IDs and rejects render target aliasing without changing previous bindings" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    provide { Runtime, Live } {
+        let target_usage = gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED)
+        let target = gpu.Gpu.create_texture(gpu.TextureDesc { width: 2, height: 1, format: .Rgba8Unorm, usage: target_usage })?
+        defer gpu.Gpu.destroy_texture(move target)
+        let pixels = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 8, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST) })?
+        defer gpu.Gpu.destroy_buffer(move pixels)
+        let indices = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 8, usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST) })?
+        defer gpu.Gpu.destroy_buffer(move indices)
+        gpu.Gpu.write_buffer(mut indices, 0, [0, 0, 1, 0, 2, 0, 0, 0])?
+        let shader = gpu.Gpu.compile_shader(.Msl, TRIANGLE)?
+        defer gpu.Gpu.destroy_shader(move shader)
+        let pipeline = gpu.Gpu.create_render_pipeline(shader, "fullscreen", "red", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm })?
+        defer gpu.Gpu.destroy_render_pipeline(move pipeline)
+        let color_usage = gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        let color = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 260, usage: color_usage })?
+        defer gpu.Gpu.destroy_buffer(move color)
+        gpu.Gpu.write_buffer(mut color, 0, [1, 0, 0, 0])?
+        gpu.Gpu.write_buffer(mut color, 256, [0, 0, 0, 0])?
+        let valid = render_group(color, target, false)?
+        defer gpu.Gpu.destroy_bind_group(move valid)
+        let alias = render_group(color, target, true)?
+        defer gpu.Gpu.destroy_bind_group(move alias)
+        let fence = render(pipeline, indices, target, pixels, valid, alias)?
+        gpu.Gpu.wait_fence(fence)?
+        let bytes: [u8; 8] = [0; 8]
+        assert gpu.Gpu.read_buffer(pixels, 0, mut bytes)? == 8
+        assert bytes == [0, 255, 0, 255, 255, 0, 0, 255]
+    }
+}
+
+priv fn record_copy(src: gpu.Buffer, dst: gpu.Buffer) -> gpu.CommandBuffer needs { gpu.Gpu } fails { gpu.Error } {
+    let encoder = gpu.Gpu.begin_encoder()?
+    let copied = try gpu.Gpu.copy_buffer(mut encoder, src, 0, dst, 0, 4)
+    if copied is .Err(error) {
+        gpu.Gpu.discard_encoder(move encoder)
+        fail error
+    }
+    gpu.Gpu.finish(move encoder)?
+}
+
+priv fn copy_source() -> gpu.Buffer needs { gpu.Gpu } fails { gpu.Error } {
+    let buffer = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 4, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST) })?
+    let written = try gpu.Gpu.write_buffer(mut buffer, 0, [48, 65, 82, 44])
+    if written is .Err(error) {
+        gpu.Gpu.destroy_buffer(move buffer)
+        fail error
+    }
+    move buffer
+}
+
+priv fn record_with_retired_source(dst: gpu.Buffer) -> gpu.CommandBuffer needs { gpu.Gpu } fails { gpu.Error } {
+    let src = copy_source()?
+    defer gpu.Gpu.destroy_buffer(move src)
+    record_copy(src, dst)?
+}
+
+priv fn submit_and_retire_source(dst: gpu.Buffer) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let src = copy_source()?
+    defer gpu.Gpu.destroy_buffer(move src)
+    let command = record_copy(src, dst)?
+    gpu.Gpu.submit(move command)?
+}
+
+test "Metal rejects a retired dependency before submit and retains valid submitted resources" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    let foreign = provide { Runtime, Live } {
+        let dst = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 4, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) })?
+        defer gpu.Gpu.destroy_buffer(move dst)
+        let stale = record_with_retired_source(dst)?
+        let rejected = try gpu.Gpu.submit(move stale)
+        assert rejected is .Err(.InvalidHandle)
+
+        let first = submit_and_retire_source(dst)?
+        let second = submit_and_retire_source(dst)?
+        assert first != second
+        gpu.Gpu.wait_fence(second)?
+        assert gpu.Gpu.poll_fence(first)
+        assert gpu.Gpu.poll_fence(second)
+        let bytes: [u8; 4] = [0; 4]
+        assert gpu.Gpu.read_buffer(dst, 0, mut bytes)? == 4
+        assert bytes == [48, 65, 82, 44]
+        second
+    }
+    provide { Runtime, Live } {
+        assert !gpu.Gpu.poll_fence(foreign)
+        let rejected = try gpu.Gpu.wait_fence(foreign)
+        assert rejected is .Err(.InvalidHandle)
+    }
+}
+
+priv fn texture_round_trip(src: gpu.Buffer, texture: gpu.Texture, dst: gpu.Buffer) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let layout = gpu.RowLayout.new(2, 2, 4, gpu.WEBGPU_ROW_ALIGN) ?? fail .InvalidDesc
+    let encoder = gpu.Gpu.begin_encoder()?
+    let copied = try {
+        gpu.Gpu.copy_buf_to_tex(mut encoder, src, 0, layout, texture)?
+        gpu.Gpu.copy_tex_to_buf(mut encoder, texture, dst, 0, layout)?
+    }
+    if copied is .Err(error) {
+        gpu.Gpu.discard_encoder(move encoder)
+        fail error
+    }
+    let command = gpu.Gpu.finish(move encoder)?
+    gpu.Gpu.submit(move command)?
+}
+
+test "Metal texture upload and readback honor padded rows" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    provide { Runtime, Live } {
+        let src_usage = gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        let dst_usage = gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        let src = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 264, usage: src_usage })?
+        defer gpu.Gpu.destroy_buffer(move src)
+        let dst = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 264, usage: dst_usage })?
+        defer gpu.Gpu.destroy_buffer(move dst)
+        let usage = gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST)
+        let texture = gpu.Gpu.create_texture(gpu.TextureDesc { width: 2, height: 2, format: .Rgba8Unorm, usage })?
+        defer gpu.Gpu.destroy_texture(move texture)
+        gpu.Gpu.write_buffer(mut src, 0, [1, 2, 3, 4, 5, 6, 7, 8])?
+        gpu.Gpu.write_buffer(mut src, 256, [9, 10, 11, 12, 13, 14, 15, 16])?
+        gpu.Gpu.write_buffer(mut dst, 8, [99, 99, 99, 99])?
+        let fence = texture_round_trip(src, texture, dst)?
+        let first: [u8; 12] = [0; 12]
+        let second: [u8; 8] = [0; 8]
+        // A host read waits for earlier GPU submissions on the same queue.
+        assert gpu.Gpu.read_buffer(dst, 0, mut first)? == 12
+        assert gpu.Gpu.poll_fence(fence)
+        assert gpu.Gpu.read_buffer(dst, 256, mut second)? == 8
+        assert first == [1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99]
+        assert second == [9, 10, 11, 12, 13, 14, 15, 16]
+    }
+}
+
+priv fn hit_queue_limit(left: u32) -> bool needs { gpu.Gpu } fails { gpu.Error } {
+    if left == 0 {
+        let next = try gpu.Gpu.begin_encoder()
+        return match move next {
+            .Err(error) => error is .EncoderFailed,
+            .Ok(encoder) => {
+                gpu.Gpu.discard_encoder(move encoder)
+                false
+            },
+        }
+    }
+    let encoder = gpu.Gpu.begin_encoder()?
+    let commands = gpu.Gpu.finish(move encoder)?
+    defer gpu.Gpu.discard_commands(move commands)
+    hit_queue_limit(left - 1)?
+}
+
+test "Metal command capacity fails without blocking and discard restores capacity" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    provide { Runtime, Live } {
+        assert hit_queue_limit(64)?
+        let encoder = gpu.Gpu.begin_encoder()?
+        let commands = gpu.Gpu.finish(move encoder)?
+        let fence = gpu.Gpu.submit(move commands)?
+        gpu.Gpu.wait_fence(fence)?
+    }
+}
+
+test "Metal rejects oversized pitch and incomplete texture layouts in both copy directions" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    provide { Runtime, Live } {
+        let usage = gpu.BufferUsage.from_bits(gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        let buffer = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 262_148, usage })?
+        defer gpu.Gpu.destroy_buffer(move buffer)
+        let usage = gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST)
+        let texture = gpu.Gpu.create_texture(gpu.TextureDesc { width: 1, height: 2, format: .Rgba8Unorm, usage })?
+        defer gpu.Gpu.destroy_texture(move texture)
+        let wide = gpu.RowLayout.new(1, 2, 4, 262_144) ?? fail gpu.Error.InvalidDesc
+        let short = gpu.RowLayout.tight(1, 1, 4) ?? fail gpu.Error.InvalidDesc
+        let empty = gpu.RowLayout.tight(0, 0, 4) ?? fail gpu.Error.InvalidDesc
+        let encoder = gpu.Gpu.begin_encoder()?
+        defer gpu.Gpu.discard_encoder(move encoder)
+        for layout in [wide, short, empty] {
+            let upload = try gpu.Gpu.copy_buf_to_tex(mut encoder, buffer, 0, layout, texture)
+            let readback = try gpu.Gpu.copy_tex_to_buf(mut encoder, texture, buffer, 0, layout)
+            assert upload is .Err(.InvalidDesc)
+            assert readback is .Err(.InvalidDesc)
+        }
+    }
+}
+
+test "Metal binding and texture validation report the right errors" {
+    if std.os.target_os() != 1 { return }
+    let available = provide { Runtime } { device_available() }
+    if !available { return }
+    provide { Runtime, Live } {
+        let invalid = gpu.TextureDesc {
+            width: 16_385, height: 1, format: .Rgba8Unorm,
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_DST),
+        }
+        let texture = try gpu.Gpu.create_texture(invalid)
+        match move texture {
+            .Err(error) => assert error is .InvalidDesc,
+            .Ok(t) => {
+                gpu.Gpu.destroy_texture(move t)
+                assert false
+            },
+        }
+        let buffer = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 512, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE) })?
+        defer gpu.Gpu.destroy_buffer(move buffer)
+        let group = gpu.Gpu.begin_bind_group()?
+        defer gpu.Gpu.discard_bind_group(move group)
+        let offset = try gpu.Gpu.bind_buffer(mut group, 0, buffer, 4, 4)
+        let size = try gpu.Gpu.bind_buffer(mut group, 0, buffer, 256, 3)
+        let empty = try gpu.Gpu.bind_buffer(mut group, 0, buffer, 256, 0)
+        assert offset is .Err(.Unaligned)
+        assert size is .Err(.Unaligned)
+        assert empty is .Err(.InvalidDesc)
+        gpu.Gpu.bind_buffer(mut group, 0, buffer, 256, 4)?
+    }
+}

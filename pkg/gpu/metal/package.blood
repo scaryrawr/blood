@@ -1,0 +1,18 @@
+Package {
+    name: "gpu.metal"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "gpu" }]
+    ffi: Ffi {
+        symbols: ["blood_gpu_metal_*"]
+        macos: Link {
+            c_sources: ["metal.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Foundation", "Metal"]
+        }
+    }
+    batches: [
+        Batch { name: "gpu.metal", include: ["pkg/gpu/metal/*.blood"], exclude: ["pkg/gpu/metal/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/gpu/metal/*_tests.blood"] }
+    ]
+}

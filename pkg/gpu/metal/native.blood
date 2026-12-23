@@ -1,0 +1,144 @@
+namespace gpu.metal
+
+@target(os: "macos")
+priv extern service Native {
+    fn open() -> Option<std.ffi.Ptr<u8>> = "blood_gpu_metal_open"
+    fn close(ctx: std.ffi.Ptr<u8>) = "blood_gpu_metal_close"
+    fn drop(ctx: std.ffi.Ptr<u8>, raw: u64) = "blood_gpu_metal_drop"
+
+    fn buffer(ctx: std.ffi.Ptr<u8>, size: u64) -> u64 = "blood_gpu_metal_buffer"
+    fn import_buffer(ctx: std.ffi.Ptr<u8>, object: std.ffi.Ptr<u8>, size: u64, allow_untracked: u8, mut raw: u64) -> i32 = "blood_gpu_metal_import_buffer"
+    fn write(ctx: std.ffi.Ptr<u8>, raw: u64, offset: u64, bytes: [u8]) -> i32 = "blood_gpu_metal_write"
+    fn read(ctx: std.ffi.Ptr<u8>, raw: u64, offset: u64, mut dst: [u8]) -> i32 = "blood_gpu_metal_read"
+    fn texture(ctx: std.ffi.Ptr<u8>, w: u32, h: u32, format: u32, usage: u32, mips: u32, samples: u32, mut raw: u64) -> i32 = "blood_gpu_metal_texture"
+    fn shader(ctx: std.ffi.Ptr<u8>, binary: u8, bytes: [u8]) -> u64 = "blood_gpu_metal_shader"
+    fn compute_pipeline(ctx: std.ffi.Ptr<u8>, shader: u64, name: [u8]) -> u64 = "blood_gpu_metal_compute_pipeline"
+    fn render_pipeline(ctx: std.ffi.Ptr<u8>, shader: u64, vs: [u8], fs: [u8], color: u32, samples: u32, cull: u32, stride: u32, blend: u8) -> u64 = "blood_gpu_metal_render_pipeline"
+
+    fn group(ctx: std.ffi.Ptr<u8>) -> u64 = "blood_gpu_metal_group"
+    fn bind(ctx: std.ffi.Ptr<u8>, group: u64, slot: u32, resource: u64, offset: u64, texture: u8) -> i32 = "blood_gpu_metal_bind"
+    fn finish_group(ctx: std.ffi.Ptr<u8>, group: u64) -> i32 = "blood_gpu_metal_finish_group"
+
+    fn encoder(ctx: std.ffi.Ptr<u8>) -> u64 = "blood_gpu_metal_encoder"
+    fn copy_buffer(ctx: std.ffi.Ptr<u8>, record: u64, src: u64, src_offset: u64, dst: u64, dst_offset: u64, len: u64) -> i32 = "blood_gpu_metal_copy_buffer"
+    fn copy_texture(ctx: std.ffi.Ptr<u8>, record: u64, buffer: u64, texture: u64, offset: u64, pitch: u64, w: u32, h: u32, upload: u8) -> i32 = "blood_gpu_metal_copy_texture"
+    fn begin_compute(ctx: std.ffi.Ptr<u8>, record: u64) -> i32 = "blood_gpu_metal_begin_compute"
+    fn set_compute(ctx: std.ffi.Ptr<u8>, record: u64, pipe: u64) -> i32 = "blood_gpu_metal_set_compute"
+    fn set_group(ctx: std.ffi.Ptr<u8>, record: u64, index: u32, group: u64, render: u8) -> i32 = "blood_gpu_metal_set_group"
+    fn dispatch(ctx: std.ffi.Ptr<u8>, record: u64, x: u32, y: u32, z: u32) -> i32 = "blood_gpu_metal_dispatch"
+    fn dispatch_threadgroups(ctx: std.ffi.Ptr<u8>, record: u64, x: u32, y: u32, z: u32, width: u32, height: u32, depth: u32) -> i32 = "blood_gpu_metal_dispatch_threadgroups"
+    fn begin_render(ctx: std.ffi.Ptr<u8>, record: u64, target: u64, load: u8, store: u8, r: f32, g: f32, b: f32, a: f32) -> i32 = "blood_gpu_metal_begin_render"
+    fn set_render(ctx: std.ffi.Ptr<u8>, record: u64, pipe: u64) -> i32 = "blood_gpu_metal_set_render"
+    fn vertex(ctx: std.ffi.Ptr<u8>, record: u64, slot: u32, buffer: u64, offset: u64, size: u64) -> i32 = "blood_gpu_metal_vertex"
+    fn index(ctx: std.ffi.Ptr<u8>, record: u64, buffer: u64, offset: u64, size: u64, width: u32) -> i32 = "blood_gpu_metal_index"
+    fn scissor(ctx: std.ffi.Ptr<u8>, record: u64, x: u32, y: u32, w: u32, h: u32) -> i32 = "blood_gpu_metal_scissor"
+    fn draw(ctx: std.ffi.Ptr<u8>, record: u64, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) -> i32 = "blood_gpu_metal_draw"
+    fn draw_indexed(ctx: std.ffi.Ptr<u8>, record: u64, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) -> i32 = "blood_gpu_metal_draw_indexed"
+    fn end_pass(ctx: std.ffi.Ptr<u8>, record: u64) = "blood_gpu_metal_end_pass"
+
+    fn submit(ctx: std.ffi.Ptr<u8>, record: u64, mut serial: u64) -> i32 = "blood_gpu_metal_submit"
+    fn poll(ctx: std.ffi.Ptr<u8>, serial: u64) -> u8 = "blood_gpu_metal_poll"
+    fn wait(ctx: std.ffi.Ptr<u8>, serial: u64) -> i32 = "blood_gpu_metal_wait"
+}
+
+/// Native authority to supply alongside `Live` in a `provide` block.
+pub bundle Runtime = { Native }
+
+priv fn open_device() -> std.ffi.Ptr<u8> needs { Native } fails { gpu.Error } {
+    if std.os.target_os() != 1 { fail .NoDevice }
+    Native.open() ?? fail .NoDevice
+}
+
+priv fn close_device(ctx: std.ffi.Ptr<u8>) needs { Native } { Native.close(ctx) }
+
+priv fn status(code: i32) fails { gpu.Error } {
+    match code {
+        0 => (),
+        1 => fail .InvalidHandle,
+        2 => fail .InvalidDesc,
+        3 => fail .InvalidUsage,
+        4 => fail .OutOfBounds,
+        5 => fail .InvalidPipeline,
+        6 => fail .EncoderFailed,
+        8 => fail .OutOfMemory,
+        _ => fail .SubmitFailed,
+    }
+}
+
+priv fn resource(raw: u64, error: gpu.Error) -> u64 fails { gpu.Error } {
+    if raw == 0 { fail error }
+    raw
+}
+
+priv fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+priv fn import_shared(ctx: std.ffi.Ptr<u8>, scope: gpu.Issuer, object: std.ffi.Ptr<u8>, desc: gpu.BufferDesc,
+    allow_untracked: bool) -> gpu.Buffer needs { Native } fails { gpu.Error } {
+    desc.validate()?
+    if object.is_null() { fail .InvalidHandle }
+    let raw: u64 = 0
+    status(Native.import_buffer(ctx, object, desc.size, flag(allow_untracked), mut raw))?
+    scope.buffer(raw, desc)
+}
+
+// Values from Metal's MTLPixelFormat and MTLTextureUsage enums.
+priv fn pixel_format(format: gpu.TextureFormat) -> u32 {
+    match format {
+        .R8Unorm => 10,
+        .Rg8Uint => 33,
+        .R16Float => 25,
+        .Rgba8Unorm => 70,
+        .Rgba8UnormSrgb => 71,
+        .Bgra8Unorm => 80,
+        .Bgra8UnormSrgb => 81,
+        .Rgba16Float => 115,
+        .Rgba32Float => 125,
+        .Depth32Float => 252,
+    }
+}
+
+priv fn texture_usage(usage: gpu.TextureUsage) -> u32 {
+    let read: u32 = if usage.has(gpu.TEX_SAMPLED) || usage.has(gpu.TEX_STORAGE) { 1 } else { 0 }
+    let write: u32 = if usage.has(gpu.TEX_STORAGE) { 2 } else { 0 }
+    let target: u32 = if usage.has(gpu.TEX_RENDER_ATTACHMENT) { 4 } else { 0 }
+    read | write | target
+}
+
+priv fn cull_mode(cull: gpu.CullMode) -> u32 {
+    match cull { .None => 0, .Front => 1, .Back => 2 }
+}
+
+priv fn range(cap: u64, offset: u64, len: u64) fails { gpu.Error } {
+    if offset > cap || len > cap - offset { fail .OutOfBounds }
+}
+
+priv fn aligned(offset: u64, size: u64, align: u64) fails { gpu.Error } {
+    if offset % align != 0 || size % align != 0 { fail .Unaligned }
+}
+
+priv fn copy_texture(
+    ctx: std.ffi.Ptr<u8>, record: u64, buffer: u64, texture: u64, b: gpu.Buffer, t: gpu.Texture,
+    offset: u64, layout: gpu.RowLayout, upload: bool,
+) needs { Native } fails { gpu.Error } {
+    let desc = t.desc()
+    if upload {
+        if !b.usage().has(gpu.BUF_COPY_SRC) || !desc.usage.has(gpu.TEX_COPY_DST) { fail .InvalidUsage }
+    } else {
+        if !b.usage().has(gpu.BUF_COPY_DST) || !desc.usage.has(gpu.TEX_COPY_SRC) { fail .InvalidUsage }
+    }
+    if desc.samples != 1 || desc.format.is_depth() { fail .InvalidUsage }
+    let width = layout.width()
+    let height = layout.height()
+    if width != desc.width || height != desc.height || layout.bytes_per_pixel() != desc.format.bytes_per_pixel() {
+        fail .InvalidDesc
+    }
+    let bpp = layout.bytes_per_pixel().to_u64()
+    aligned(offset, 0, std.num.max(gpu.WEBGPU_COPY_ALIGN, bpp))?
+    let pitch = layout.aligned_bpr()
+    // Metal limits blit row pitch to the byte width of 16,384 texels.
+    if pitch > 16_384 * bpp { fail .InvalidDesc }
+    if height > 1 { aligned(pitch, 0, gpu.WEBGPU_ROW_ALIGN.to_u64())? }
+    let len = layout.total_bytes() - (pitch - layout.tight_bpr())
+    range(b.size(), offset, len)?
+    status(Native.copy_texture(ctx, record, buffer, texture, offset, pitch, width, height, flag(upload)))?
+}

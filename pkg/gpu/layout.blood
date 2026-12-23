@@ -8,6 +8,11 @@ pub const WEBGPU_ROW_ALIGN: u32 = 256u32
 /// Required byte alignment for WebGPU buffer copy offsets and lengths.
 pub const WEBGPU_COPY_ALIGN: u64 = 4u64
 
+/// Minimum byte alignment for `BUF_UNIFORM` bindings (WebGPU default).
+pub const WEBGPU_UNIFORM_OFFSET_ALIGN: u64 = 256u64
+/// Minimum byte alignment for `BUF_STORAGE` bindings (WebGPU default).
+pub const WEBGPU_STORAGE_OFFSET_ALIGN: u64 = 256u64
+
 priv const U32_MAX: u32 = 0xFFFF_FFFFu32
 priv const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 priv const U64_TOP_BIT: u64 = 0x8000_0000_0000_0000u64

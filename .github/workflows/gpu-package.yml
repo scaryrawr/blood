@@ -1,0 +1,59 @@
+name: GPU package
+on:
+  push:
+    branches: [dev]
+    paths: ['pkg/gpu/**', '.github/workflows/gpu-package.yml']
+  pull_request:
+    paths: ['pkg/gpu/**', '.github/workflows/gpu-package.yml']
+  workflow_dispatch:
+    inputs:
+      require_metal:
+        description: Require a Metal device
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: gpu-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - run: .github/release/seed.sh linux-x86_64
+        env:
+          BLOOD_RELEASE_REPO: anomalyco/blood
+      - run: blood test pkg/gpu/gpu_tests.blood --engine native
+  metal:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - run: .github/release/seed.sh macos-arm64
+        env:
+          BLOOD_RELEASE_REPO: anomalyco/blood
+      - run: |
+          blood check pkg/gpu/
+          blood lint pkg/gpu/
+          clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only pkg/gpu/metal/metal.m
+      - name: Check device availability
+        id: device
+        run: |
+          available=$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+          echo "Metal device available: $available" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$available" != true ]]; then
+            echo '::warning::No Metal device. Hardware tests skipped.'
+            [[ '${{ inputs.require_metal }}' != true ]]
+          fi
+      - name: Test Metal hardware
+        if: steps.device.outputs.available == 'true'
+        env:
+          MTL_DEBUG_LAYER: '1'
+          MTL_SHADER_VALIDATION: '1'
+        run: blood test pkg/gpu/metal/metal_tests.blood --engine native --release

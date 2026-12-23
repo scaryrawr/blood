@@ -18,12 +18,14 @@ pub struct ResourceId {
     priv device_gen: u64
 }
 
-/// Exact submission token. Callbacks are matched by equality, never by a high-water mark.
+/// Exact submission token. Provider and lease-tracker fences occupy separate domains.
+/// Callbacks are matched by equality, never by a high-water mark.
 @derive(Copy, Eq, Show)
 pub struct Fence {
     priv epoch: u64
     priv device_gen: u64
     priv serial: u64
+    priv provider: bool = false
 }
 
 @inline
@@ -521,7 +523,7 @@ pub fn LeaseTracker.submit(mut t: LeaseTracker, device_gen: u64, used: [Resource
 /// unknown, stale, or duplicate fences.
 @budget(max_heap_allocs: 0)
 pub fn LeaseTracker.complete(mut t: LeaseTracker, fence: Fence) -> bool {
-    if fence.epoch != t.epoch { return false }
+    if fence.provider || fence.epoch != t.epoch { return false }
     let slot = flight_find(t, fence)
     if slot == LEASE_EMPTY { return false }
     let at = slot.to_u64()

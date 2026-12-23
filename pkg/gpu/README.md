@@ -11,8 +11,8 @@ offset/range and vertex-buffer slot 0 presence). Each `provide { Gpu.Sim }` auto
 `std.sync.next_unique_id()`; passing a `move`-consumed handle into another scope traps instead
 of silently leaking it.
 
-Backend drivers (Metal, D3D12, Vulkan/wgpu, browser WebGPU) stay outside this package and own the
-hardware last mile.
+Backend drivers stay outside this package and use scoped `Issuer` handles. [`gpu.metal`](metal/)
+is the native Metal provider for `Gpu`.
 
 ## Modules
 
@@ -23,6 +23,7 @@ hardware last mile.
 | `ring.blood` | `FrameRing`: N-slot per-frame bump allocator tracking unique busy fences and idle-only growth, decoupled from GPU buffer pointers. |
 | `cache.blood` | `CacheKey` (streaming domain-separated 128-bit BLAKE3), bounded `LruIndex` with optional byte budget, and 48-byte `CacheHeader` binary-cache envelope. |
 | `handles.blood` | Linear handles (`Buffer`, `Texture`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `CommandBuffer`), usage masks, descriptors, and `Error`. |
+| `issuer.blood` | Scoped construction and unwrapping of linear handles and fences for backend providers. |
 | `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions and explicit `Fence` submission. |
 | `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, and canonical `SimOp` tracing. |
 

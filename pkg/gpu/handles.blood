@@ -30,6 +30,16 @@ pub const BUF_INDIRECT: u32 = 0x0100u32
 @inline @budget(max_heap_allocs: 0) pub fn BufferUsage.has(u: BufferUsage, flag: u32) -> bool { (u.bits & flag) == flag }
 @inline @budget(max_heap_allocs: 0) pub fn BufferUsage.is_empty(u: BufferUsage) -> bool { u.bits == 0u32 }
 
+/// Checks usage, alignment and bounds for a buffer binding shared by GPU providers.
+pub fn BufferUsage.validate_binding(usage: BufferUsage, capacity: u64, offset: u64, size: u64) fails { Error } {
+    if size == 0 { fail .InvalidDesc }
+    let uniform = usage.has(BUF_UNIFORM)
+    if !uniform && !usage.has(BUF_STORAGE) { fail .InvalidUsage }
+    let alignment = if uniform { WEBGPU_UNIFORM_OFFSET_ALIGN } else { WEBGPU_STORAGE_OFFSET_ALIGN }
+    if offset % alignment != 0 || size % WEBGPU_COPY_ALIGN != 0 { fail .Unaligned }
+    if offset > capacity || size > capacity - offset { fail .OutOfBounds }
+}
+
 /// Bitmask declaring how a `Texture` may be used.
 @derive(Copy, Eq, Show)
 pub struct TextureUsage {

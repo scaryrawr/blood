@@ -1,0 +1,221 @@
+namespace gpu.metal
+
+/// Metal operations on the same queue and handles as `gpu.Gpu`.
+pub service Metal {
+    /// Retain a tracked shared MTLBuffer and expose its first desc.size bytes.
+    fn import_buffer(object: std.ffi.Ptr<u8>, desc: gpu.BufferDesc) -> gpu.Buffer fails { gpu.Error }
+    /// Also accept untracked shared buffers. The caller must serialize all uses and
+    /// hold exclusive control of the backing allocation through fence completion.
+    fn import_synchronized_buffer(object: std.ffi.Ptr<u8>, desc: gpu.BufferDesc) -> gpu.Buffer fails { gpu.Error }
+    /// Dispatch whole threadgroups, specifying group counts followed by threads per group.
+    fn dispatch_threadgroups(mut p: gpu.ComputePass, x: u32, y: u32, z: u32, width: u32, height: u32, depth: u32) fails { gpu.Error }
+}
+
+/// Supplies `gpu.Gpu` and `Metal` on an isolated Metal command queue.
+pub layer Live(): gpu.Gpu, Metal needs { Native } fails { gpu.Error } {
+    let scope: gpu.Issuer = gpu.Issuer.new()
+    let ctx: std.ffi.Ptr<u8> = open_device()?
+    defer close_device(ctx)
+
+    fn device_gen() -> u64 { 1 }
+
+    fn import_buffer(object: std.ffi.Ptr<u8>, desc: gpu.BufferDesc) -> gpu.Buffer fails { gpu.Error } {
+        import_shared(ctx, scope, object, desc, false)?
+    }
+    fn import_synchronized_buffer(object: std.ffi.Ptr<u8>, desc: gpu.BufferDesc) -> gpu.Buffer fails { gpu.Error } {
+        import_shared(ctx, scope, object, desc, true)?
+    }
+
+    fn create_buffer(desc: gpu.BufferDesc) -> gpu.Buffer fails { gpu.Error } {
+        desc.validate()?
+        let raw = resource(Native.buffer(ctx, desc.size), .OutOfMemory)?
+        scope.buffer(raw, desc)
+    }
+    fn destroy_buffer(move b: gpu.Buffer) { Native.drop(ctx, scope.take_buffer(move b)) }
+    fn write_buffer(mut b: gpu.Buffer, offset: u64, bytes: [u8]) fails { gpu.Error } {
+        let raw = scope.buffer_id(b)?
+        if !b.usage().has(gpu.BUF_COPY_DST) { fail .InvalidUsage }
+        aligned(offset, bytes.len(), gpu.WEBGPU_COPY_ALIGN)?
+        range(b.size(), offset, bytes.len())?
+        status(Native.write(ctx, raw, offset, bytes))?
+    }
+    fn read_buffer(b: gpu.Buffer, offset: u64, mut dst: [u8]) -> u64 fails { gpu.Error } {
+        let raw = scope.buffer_id(b)?
+        if !b.usage().has(gpu.BUF_MAP_READ) && !b.usage().has(gpu.BUF_COPY_SRC) { fail .InvalidUsage }
+        aligned(offset, dst.len(), gpu.WEBGPU_COPY_ALIGN)?
+        range(b.size(), offset, dst.len())?
+        status(Native.read(ctx, raw, offset, mut dst))?
+        dst.len()
+    }
+
+    fn create_texture(desc: gpu.TextureDesc) -> gpu.Texture fails { gpu.Error } {
+        desc.validate()?
+        let raw: u64 = 0
+        status(Native.texture(ctx, desc.width, desc.height, pixel_format(desc.format), texture_usage(desc.usage), desc.mip_levels, desc.samples, mut raw))?
+        scope.texture(raw, desc)
+    }
+    fn destroy_texture(move t: gpu.Texture) { Native.drop(ctx, scope.take_texture(move t)) }
+
+    fn compile_shader(format: gpu.ShaderFormat, bytes: [u8]) -> gpu.Shader fails { gpu.Error } {
+        if !(format is .Msl | .Metallib) { fail .InvalidShader }
+        let raw = resource(Native.shader(ctx, flag(format is .Metallib), bytes), .InvalidShader)?
+        scope.shader(raw)
+    }
+    fn destroy_shader(move s: gpu.Shader) { Native.drop(ctx, scope.take_shader(move s)) }
+    fn create_compute_pipeline(shader: gpu.Shader, entry: str) -> gpu.ComputePipeline fails { gpu.Error } {
+        let raw = Native.compute_pipeline(ctx, scope.shader_id(shader)?, entry)
+        scope.compute_pipeline(resource(raw, .InvalidPipeline)?)
+    }
+    fn destroy_compute_pipeline(move p: gpu.ComputePipeline) { Native.drop(ctx, scope.take_compute_pipeline(move p)) }
+    fn create_render_pipeline(shader: gpu.Shader, vs: str, fs: str, desc: gpu.RenderPipelineDesc) -> gpu.Pipeline fails { gpu.Error } {
+        desc.validate()?
+        // Gpu.begin_render supplies only a color attachment.
+        if desc.depth_format.is_some() { fail .InvalidDesc }
+        let raw = Native.render_pipeline(ctx, scope.shader_id(shader)?, vs, fs, pixel_format(desc.color_format), desc.samples,
+            cull_mode(desc.cull), desc.vertex_stride, flag(desc.alpha_blend))
+        scope.pipeline(resource(raw, .InvalidPipeline)?)
+    }
+    fn destroy_render_pipeline(move p: gpu.Pipeline) { Native.drop(ctx, scope.take_pipeline(move p)) }
+
+    fn begin_bind_group() -> gpu.BindGroupBuilder fails { gpu.Error } {
+        scope.bind_builder(resource(Native.group(ctx), .OutOfMemory)?)
+    }
+    fn bind_buffer(mut group: gpu.BindGroupBuilder, binding: u32, b: gpu.Buffer, offset: u64, size: u64) fails { gpu.Error } {
+        let raw = scope.buffer_id(b)?
+        b.usage().validate_binding(b.size(), offset, size)?
+        status(Native.bind(ctx, scope.bind_builder_id(group)?, binding, raw, offset, 0))?
+    }
+    fn bind_texture(mut group: gpu.BindGroupBuilder, binding: u32, t: gpu.Texture) fails { gpu.Error } {
+        let raw = scope.texture_id(t)?
+        if !t.usage().has(gpu.TEX_SAMPLED) && !t.usage().has(gpu.TEX_STORAGE) { fail .InvalidUsage }
+        status(Native.bind(ctx, scope.bind_builder_id(group)?, binding, raw, 0, 1))?
+    }
+    fn build_bind_group(move group: gpu.BindGroupBuilder) -> gpu.BindGroup fails { gpu.Error } {
+        let raw = scope.take_bind_builder(move group)
+        status(Native.finish_group(ctx, raw))?
+        scope.bind_group(raw)
+    }
+    fn discard_bind_group(move g: gpu.BindGroupBuilder) { Native.drop(ctx, scope.take_bind_builder(move g)) }
+    fn destroy_bind_group(move g: gpu.BindGroup) { Native.drop(ctx, scope.take_bind_group(move g)) }
+
+    fn begin_encoder() -> gpu.Encoder fails { gpu.Error } {
+        scope.encoder(resource(Native.encoder(ctx), .EncoderFailed)?)
+    }
+    fn copy_buffer(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, dst: gpu.Buffer, dst_off: u64, len: u64) fails { gpu.Error } {
+        let s = scope.buffer_id(src)?
+        let d = scope.buffer_id(dst)?
+        if s == d || !src.usage().has(gpu.BUF_COPY_SRC) || !dst.usage().has(gpu.BUF_COPY_DST) { fail .InvalidUsage }
+        aligned(src_off, len, gpu.WEBGPU_COPY_ALIGN)?
+        aligned(dst_off, len, gpu.WEBGPU_COPY_ALIGN)?
+        range(src.size(), src_off, len)?
+        range(dst.size(), dst_off, len)?
+        status(Native.copy_buffer(ctx, scope.encoder_id(e)?, s, src_off, d, dst_off, len))?
+    }
+    fn copy_buf_to_tex(mut e: gpu.Encoder, src: gpu.Buffer, src_off: u64, layout: gpu.RowLayout, dst: gpu.Texture) fails { gpu.Error } {
+        copy_texture(ctx, scope.encoder_id(e)?, scope.buffer_id(src)?, scope.texture_id(dst)?, src, dst, src_off, layout, true)?
+    }
+    fn copy_tex_to_buf(mut e: gpu.Encoder, src: gpu.Texture, dst: gpu.Buffer, dst_off: u64, layout: gpu.RowLayout) fails { gpu.Error } {
+        copy_texture(ctx, scope.encoder_id(e)?, scope.buffer_id(dst)?, scope.texture_id(src)?, dst, src, dst_off, layout, false)?
+    }
+    fn finish(move e: gpu.Encoder) -> gpu.CommandBuffer {
+        scope.commands(scope.take_encoder(move e))
+    }
+    fn discard_encoder(move e: gpu.Encoder) { Native.drop(ctx, scope.take_encoder(move e)) }
+    fn discard_commands(move cmd: gpu.CommandBuffer) { Native.drop(ctx, scope.take_commands(move cmd)) }
+
+    fn begin_compute(move e: gpu.Encoder) -> gpu.ComputePass fails { gpu.Error } {
+        let raw = scope.take_encoder(move e)
+        errdefer Native.drop(ctx, raw)
+        status(Native.begin_compute(ctx, raw))?
+        scope.compute_pass(raw)
+    }
+    fn set_compute_pipeline(mut p: gpu.ComputePass, pipe: gpu.ComputePipeline) fails { gpu.Error } {
+        status(Native.set_compute(ctx, scope.compute_pass_id(p)?, scope.compute_pipeline_id(pipe)?))?
+    }
+    fn set_compute_bind_group(mut p: gpu.ComputePass, index: u32, g: gpu.BindGroup) fails { gpu.Error } {
+        status(Native.set_group(ctx, scope.compute_pass_id(p)?, index, scope.bind_group_id(g)?, 0))?
+    }
+    fn dispatch(mut p: gpu.ComputePass, x: u32, y: u32, z: u32) fails { gpu.Error } {
+        if x == 0 || y == 0 || z == 0 { fail .InvalidDesc }
+        status(Native.dispatch(ctx, scope.compute_pass_id(p)?, x, y, z))?
+    }
+    fn dispatch_threadgroups(mut p: gpu.ComputePass, x: u32, y: u32, z: u32, width: u32, height: u32, depth: u32) fails { gpu.Error } {
+        status(Native.dispatch_threadgroups(ctx, scope.compute_pass_id(p)?, x, y, z, width, height, depth))?
+    }
+    fn end_compute(move p: gpu.ComputePass) -> gpu.Encoder {
+        let raw = scope.take_compute_pass(move p)
+        Native.end_pass(ctx, raw)
+        scope.encoder(raw)
+    }
+
+    fn begin_render(move e: gpu.Encoder, target: gpu.Texture, load: gpu.LoadOp, store: gpu.StoreOp, clear: gpu.ClearColor) -> gpu.RenderPass fails { gpu.Error } {
+        let raw = scope.take_encoder(move e)
+        errdefer Native.drop(ctx, raw)
+        let t = scope.texture_id(target)?
+        if !target.usage().has(gpu.TEX_RENDER_ATTACHMENT) || target.desc().format.is_depth() { fail .InvalidUsage }
+        if load is .Clear && (!clear.r.is_finite() || !clear.g.is_finite() || !clear.b.is_finite() || !clear.a.is_finite()) {
+            fail .InvalidDesc
+        }
+        status(Native.begin_render(ctx, raw, t, flag(load is .Load), flag(store is .Store), clear.r, clear.g, clear.b, clear.a))?
+        scope.render_pass(raw)
+    }
+    fn set_render_pipeline(mut p: gpu.RenderPass, pipe: gpu.Pipeline) fails { gpu.Error } {
+        status(Native.set_render(ctx, scope.render_pass_id(p)?, scope.pipeline_id(pipe)?))?
+    }
+    fn set_render_bind_group(mut p: gpu.RenderPass, index: u32, g: gpu.BindGroup) fails { gpu.Error } {
+        status(Native.set_group(ctx, scope.render_pass_id(p)?, index, scope.bind_group_id(g)?, 1))?
+    }
+    fn set_vertex_buffer(mut p: gpu.RenderPass, slot: u32, b: gpu.Buffer, offset: u64, size: u64) fails { gpu.Error } {
+        let raw = scope.buffer_id(b)?
+        if !b.usage().has(gpu.BUF_VERTEX) || size == 0 { fail .InvalidUsage }
+        aligned(offset, 0, gpu.WEBGPU_COPY_ALIGN)?
+        range(b.size(), offset, size)?
+        status(Native.vertex(ctx, scope.render_pass_id(p)?, slot, raw, offset, size))?
+    }
+    fn set_index_buffer(mut p: gpu.RenderPass, b: gpu.Buffer, format: gpu.IndexFormat, offset: u64, size: u64) fails { gpu.Error } {
+        let raw = scope.buffer_id(b)?
+        if !b.usage().has(gpu.BUF_INDEX) || size == 0 { fail .InvalidUsage }
+        let width = format.byte_size()
+        aligned(offset, size, width)?
+        range(b.size(), offset, size)?
+        status(Native.index(ctx, scope.render_pass_id(p)?, raw, offset, size, width.to_u32()))?
+    }
+    fn set_scissor(mut p: gpu.RenderPass, rect: gpu.DeviceBox) fails { gpu.Error } {
+        status(Native.scissor(ctx, scope.render_pass_id(p)?, rect.x0(), rect.y0(), rect.width(), rect.height()))?
+    }
+    fn draw(mut p: gpu.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) fails { gpu.Error } {
+        if vertices == 0 { fail .InvalidDesc }
+        validate_instances(first_instance, instances)?
+        if first_vertex.to_u64() + vertices.to_u64() - 1 > std.u32.MAX.to_u64() { fail .OutOfBounds }
+        status(Native.draw(ctx, scope.render_pass_id(p)?, vertices, instances, first_vertex, first_instance))?
+    }
+    fn draw_indexed(mut p: gpu.RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) fails { gpu.Error } {
+        if indices == 0 { fail .InvalidDesc }
+        validate_instances(first_instance, instances)?
+        status(Native.draw_indexed(ctx, scope.render_pass_id(p)?, indices, instances, first_index, base_vertex, first_instance))?
+    }
+    fn end_render(move p: gpu.RenderPass) -> gpu.Encoder {
+        let raw = scope.take_render_pass(move p)
+        Native.end_pass(ctx, raw)
+        scope.encoder(raw)
+    }
+
+    fn submit(move cmd: gpu.CommandBuffer) -> gpu.Fence fails { gpu.Error } {
+        let raw = scope.take_commands(move cmd)
+        let serial: u64 = 0
+        status(Native.submit(ctx, raw, mut serial))?
+        scope.fence(1, serial)
+    }
+    fn poll_fence(fence: gpu.Fence) -> bool {
+        let serial = scope.fence_serial(1, fence) ?? return false
+        Native.poll(ctx, serial) != 0
+    }
+    fn wait_fence(fence: gpu.Fence) fails { gpu.Error } {
+        status(Native.wait(ctx, scope.fence_serial(1, fence)?))?
+    }
+}
+
+priv fn validate_instances(first: u32, count: u32) fails { gpu.Error } {
+    if count == 0 { fail .InvalidDesc }
+    if first.to_u64() + count.to_u64() > std.u32.MAX.to_u64() { fail .OutOfBounds }
+}

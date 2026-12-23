@@ -1,0 +1,109 @@
+namespace gpu
+
+/// Authority for a backend to construct and unwrap handles in its own provider scope.
+/// Keep the issuer in layer state. Unwrapping with any other issuer fails or, for a
+/// consuming operation, traps so the original owner is not silently discarded.
+@derive(Copy)
+pub struct Issuer { priv id: u64 }
+
+pub fn Issuer.new() -> Issuer {
+    let id = std.sync.next_unique_id()
+    check_issuer_id(id)
+    Issuer { id }
+}
+
+// The simulator reserves the high bit for its own issuer IDs.
+priv fn check_issuer_id(id: u64) requires id > 0 && id < SIM_ISSUER_TAG {}
+
+priv fn borrow_id(scope: Issuer, owner: u64, raw: u64) -> u64 fails { Error } {
+    if scope.id != owner { fail .InvalidHandle }
+    raw
+}
+
+priv fn take_id(scope: Issuer, owner: u64, raw: u64) -> u64 requires scope.id == owner { raw }
+
+pub fn Issuer.buffer(scope: Issuer, raw: u64, desc: BufferDesc) -> Buffer {
+    Buffer { issuer: scope.id, raw, size: desc.size, usage: desc.usage, memory: desc.memory }
+}
+pub fn Issuer.buffer_id(scope: Issuer, b: Buffer) -> u64 fails { Error } { borrow_id(scope, b.issuer, b.raw)? }
+pub fn Issuer.take_buffer(scope: Issuer, move b: Buffer) -> u64 {
+    let Buffer { issuer, raw, .. } = move b
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.texture(scope: Issuer, raw: u64, desc: TextureDesc) -> Texture { Texture { issuer: scope.id, raw, desc } }
+pub fn Issuer.texture_id(scope: Issuer, t: Texture) -> u64 fails { Error } { borrow_id(scope, t.issuer, t.raw)? }
+pub fn Issuer.take_texture(scope: Issuer, move t: Texture) -> u64 {
+    let Texture { issuer, raw, .. } = move t
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.shader(scope: Issuer, raw: u64) -> Shader { Shader { issuer: scope.id, raw } }
+pub fn Issuer.shader_id(scope: Issuer, s: Shader) -> u64 fails { Error } { borrow_id(scope, s.issuer, s.raw)? }
+pub fn Issuer.take_shader(scope: Issuer, move s: Shader) -> u64 {
+    let Shader { issuer, raw } = move s
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.compute_pipeline(scope: Issuer, raw: u64) -> ComputePipeline { ComputePipeline { issuer: scope.id, raw } }
+pub fn Issuer.compute_pipeline_id(scope: Issuer, p: ComputePipeline) -> u64 fails { Error } { borrow_id(scope, p.issuer, p.raw)? }
+pub fn Issuer.take_compute_pipeline(scope: Issuer, move p: ComputePipeline) -> u64 {
+    let ComputePipeline { issuer, raw } = move p
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.pipeline(scope: Issuer, raw: u64) -> Pipeline { Pipeline { issuer: scope.id, raw } }
+pub fn Issuer.pipeline_id(scope: Issuer, p: Pipeline) -> u64 fails { Error } { borrow_id(scope, p.issuer, p.raw)? }
+pub fn Issuer.take_pipeline(scope: Issuer, move p: Pipeline) -> u64 {
+    let Pipeline { issuer, raw } = move p
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.bind_builder(scope: Issuer, raw: u64) -> BindGroupBuilder { BindGroupBuilder { issuer: scope.id, raw } }
+pub fn Issuer.bind_builder_id(scope: Issuer, b: BindGroupBuilder) -> u64 fails { Error } { borrow_id(scope, b.issuer, b.raw)? }
+pub fn Issuer.take_bind_builder(scope: Issuer, move b: BindGroupBuilder) -> u64 {
+    let BindGroupBuilder { issuer, raw } = move b
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.bind_group(scope: Issuer, raw: u64) -> BindGroup { BindGroup { issuer: scope.id, raw } }
+pub fn Issuer.bind_group_id(scope: Issuer, g: BindGroup) -> u64 fails { Error } { borrow_id(scope, g.issuer, g.raw)? }
+pub fn Issuer.take_bind_group(scope: Issuer, move g: BindGroup) -> u64 {
+    let BindGroup { issuer, raw } = move g
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.encoder(scope: Issuer, raw: u64) -> Encoder { Encoder { issuer: scope.id, raw } }
+pub fn Issuer.encoder_id(scope: Issuer, e: Encoder) -> u64 fails { Error } { borrow_id(scope, e.issuer, e.raw)? }
+pub fn Issuer.take_encoder(scope: Issuer, move e: Encoder) -> u64 {
+    let Encoder { issuer, raw } = move e
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.compute_pass(scope: Issuer, raw: u64) -> ComputePass { ComputePass { issuer: scope.id, raw } }
+pub fn Issuer.compute_pass_id(scope: Issuer, p: ComputePass) -> u64 fails { Error } { borrow_id(scope, p.issuer, p.raw)? }
+pub fn Issuer.take_compute_pass(scope: Issuer, move p: ComputePass) -> u64 {
+    let ComputePass { issuer, raw } = move p
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.render_pass(scope: Issuer, raw: u64) -> RenderPass { RenderPass { issuer: scope.id, raw } }
+pub fn Issuer.render_pass_id(scope: Issuer, p: RenderPass) -> u64 fails { Error } { borrow_id(scope, p.issuer, p.raw)? }
+pub fn Issuer.take_render_pass(scope: Issuer, move p: RenderPass) -> u64 {
+    let RenderPass { issuer, raw } = move p
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.commands(scope: Issuer, raw: u64) -> CommandBuffer { CommandBuffer { issuer: scope.id, raw } }
+pub fn Issuer.take_commands(scope: Issuer, move c: CommandBuffer) -> u64 {
+    let CommandBuffer { issuer, raw } = move c
+    take_id(scope, issuer, raw)
+}
+
+pub fn Issuer.fence(scope: Issuer, generation: u64, serial: u64) -> Fence {
+    Fence { epoch: scope.id, device_gen: generation, serial, provider: true }
+}
+pub fn Issuer.fence_serial(scope: Issuer, generation: u64, f: Fence) -> u64 fails { Error } {
+    if !f.provider || f.device_gen != generation { fail .InvalidHandle }
+    borrow_id(scope, f.epoch, f.serial)?
+}

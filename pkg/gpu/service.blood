@@ -2,9 +2,8 @@
 ///
 /// Separates recording (`Encoder`), pass scoping (`begin_compute` / `end_compute`,
 /// `begin_render` / `end_render`), submission (`submit -> Fence`), and completion (`poll_fence` /
-/// `wait_fence`). Implemented today by the in-memory `Gpu.Sim` multi-service layer (`sim.blood`);
-/// external Metal, D3D12, Vulkan/wgpu, and WebGPU adapters connect through an in-package
-/// raw-handle bridge added alongside the first native backend (keeping linear handles unforgeable).
+/// `wait_fence`). `Gpu.Sim` runs in memory and `gpu.metal.Live` runs on Metal. Backend
+/// implementations use `Issuer` to keep their linear handles scoped to their provider.
 namespace gpu
 
 pub service Gpu {
@@ -33,6 +32,7 @@ pub service Gpu {
     fn destroy_render_pipeline(move p: Pipeline)
 
     fn begin_bind_group() -> BindGroupBuilder fails { Error }
+    /// Validates the range with `BufferUsage.validate_binding`.
     fn bind_buffer(mut bg: BindGroupBuilder, binding: u32, b: Buffer, offset: u64, size: u64) fails { Error }
     fn bind_texture(mut bg: BindGroupBuilder, binding: u32, t: Texture) fails { Error }
     fn build_bind_group(move bg: BindGroupBuilder) -> BindGroup fails { Error }
@@ -41,7 +41,9 @@ pub service Gpu {
 
     fn begin_encoder() -> Encoder fails { Error }
     fn copy_buffer(mut e: Encoder, src: Buffer, src_off: u64, dst: Buffer, dst_off: u64, len: u64) fails { Error }
+    /// Copies all of mip level zero; `layout` matches the texture dimensions and texel size.
     fn copy_buf_to_tex(mut e: Encoder, src: Buffer, src_off: u64, layout: RowLayout, dst: Texture) fails { Error }
+    /// Copies all of mip level zero; `layout` matches the texture dimensions and texel size.
     fn copy_tex_to_buf(mut e: Encoder, src: Texture, dst: Buffer, dst_off: u64, layout: RowLayout) fails { Error }
     fn finish(move e: Encoder) -> CommandBuffer fails { Error }
     fn discard_encoder(move e: Encoder)
@@ -50,6 +52,7 @@ pub service Gpu {
     fn begin_compute(move e: Encoder) -> ComputePass fails { Error }
     fn set_compute_pipeline(mut p: ComputePass, pipe: ComputePipeline) fails { Error }
     fn set_compute_bind_group(mut p: ComputePass, index: u32, group: BindGroup) fails { Error }
+    /// Dispatches a logical grid of threads. The provider chooses the threadgroup shape.
     fn dispatch(mut p: ComputePass, x: u32, y: u32, z: u32) fails { Error }
     fn end_compute(move p: ComputePass) -> Encoder fails { Error }
 

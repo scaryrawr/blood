@@ -479,7 +479,7 @@ pub layer Gpu.Sim(): Gpu, SimGpuTape {
 
 /// Direct O(1) index of `fence` in `st.fences` (`next_serial` starts at 1 and `sim_submit` appends once per serial).
 priv fn sim_fence_idx(st: SimState, fence: Fence) -> Option<u64> {
-    if fence.epoch != st.issuer || fence.serial == 0u64 { return .None }
+    if !fence.provider || fence.epoch != st.issuer || fence.serial == 0u64 { return .None }
     let idx: u64 = fence.serial - 1u64
     if idx < st.fences.len() && st.fences[idx].fence == fence { .Some(idx) } else { .None }
 }

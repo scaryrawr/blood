@@ -703,3 +703,17 @@ test "LeaseTracker.submit leaves seen_stamp and counters unchanged on error and 
     assert (try tr.submit(3u64, [a])) is .Err(.Capacity) && all_stamps_zero(tr)
     assert tr.complete(f1) && tr.in_flight() == 0u64
 }
+
+test "provider and lease fences with identical numeric identities cannot complete one another" {
+    let issuer = Issuer.new()
+    let provider_fence = issuer.fence(1, 1)
+    let tracker = LeaseTracker.new(issuer.id, 1, 1, 1)
+    let .Some(binding) = tracker.bind(0, 1) else { assert false; return }
+    let lease_fence = tracker.submit(1, [binding])?
+    assert provider_fence != lease_fence
+    assert !tracker.complete(provider_fence)
+    let rejected = try issuer.fence_serial(1, lease_fence)
+    assert rejected is .Err(.InvalidHandle)
+    assert issuer.fence_serial(1, provider_fence)? == 1
+    assert tracker.complete(lease_fence)
+}
